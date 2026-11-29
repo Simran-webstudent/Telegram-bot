@@ -138,13 +138,15 @@ def save_data():
 ) = load_data()
 
 USER_STATES = {}
+PENDING_DM_ALERTS = {}
 last_error_state = None
 
 
 # --- HELPER TO EXTRACT TARGET USER ID ---
 def get_target_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message and update.message.reply_to_message and update.message.reply_to_message.from_user:
-        return update.message.reply_to_message.from_user.id
+    message = update.business_message or update.message
+    if message and message.reply_to_message and message.reply_to_message.from_user:
+        return message.reply_to_message.from_user.id
     elif context.args:
         arg = context.args[0]
         if arg.isdigit():
@@ -153,6 +155,66 @@ def get_target_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
             target_username = arg.replace("@", "").lower()
             return context.bot_data.get(f"user_{target_username}")
     return None
+
+
+# --- POST-VIEW 10-MIN CLEANUP & STATUS IN BOT DM ---
+async def start_post_view_cleanup(context: ContextTypes.DEFAULT_TYPE, alert_msg_id: int):
+    info = PENDING_DM_ALERTS.get(alert_msg_id)
+    if not info or info.get("timer_started"):
+        return
+
+    info["timer_started"] = True
+    await asyncio.sleep(600)  # 10 minutes after viewing/marking seen
+
+    current = PENDING_DM_ALERTS.pop(alert_msg_id, None)
+    if not current:
+        return
+
+    removed_items = []
+    try:
+        await context.bot.delete_message(chat_id=ADMIN_CHAT_ID, message_id=alert_msg_id)
+        removed_items.append("alert detail")
+    except Exception as e:
+        print(f"Alert delete error: {e}")
+
+    media_msg_id = current.get("media_msg_id")
+    if media_msg_id:
+        try:
+            await context.bot.delete_message(chat_id=ADMIN_CHAT_ID, message_id=media_msg_id)
+            removed_items.append("media preview")
+        except Exception as e:
+            print(f"Media delete error: {e}")
+
+    if removed_items:
+        target_name = current.get("user_name", "User")
+        target_id = current.get("user_id", "Unknown")
+        removed_text = " & ".join(removed_items)
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_CHAT_ID,
+                text=(
+                    f"🧹 **BOT DM CLEANUP STATUS**\n\n"
+                    f"👤 **User:** {target_name} (`{target_id}`)\n"
+                    f"🗑️ **Removed:** {removed_text}\n"
+                    f"⏱️ Aapke dekhne ke 10 min baad bot DM se remove kar diya gaya hai."
+                ),
+                parse_mode="Markdown",
+            )
+        except Exception as e:
+            print(f"Cleanup status error: {e}")
+
+
+async def seen_alert_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.business_message or update.message
+    if not message or not update.effective_user or update.effective_user.id != ADMIN_CHAT_ID:
+        return
+
+    replied = message.reply_to_message
+    if replied and replied.message_id in PENDING_DM_ALERTS:
+        asyncio.create_task(start_post_view_cleanup(context, replied.message_id))
+        await message.reply_text("⏳ Noted! Dekhne ke 10 min baad yeh detail/media bot DM se remove karke status bhej diya jayega.")
+    else:
+        await message.reply_text("⚠️ Bot DM mein kisi alert message par reply karke `/seen` likhein.")
 
 
 # --- ADMIN COMMANDS: STATUS, DATASTORE, MANUAL, RESTART ---
@@ -221,7 +283,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "1️⃣ **/status** — Bot system uptime & health\n"
         "2️⃣ **/datastore** — Sabhi approved aur banned lists dekhein\n"
         "3️⃣ **/manual <user_id>** — Manual chat handling toggle karein\n"
-        "4️⃣ **/check <user_id>** — User ka granular approval status check karein\n\n"
+        "4️⃣ **/check <user_id>** — User ka granular approval status check karein\n"
+        "5️⃣ **/seen** — Alert par reply karke 10-min DM cleanup timer start karein\n\n"
         "💬 **GLOBAL & TEXT CONTROLS:**\n"
         "   • `/approve <id>` / `/restrict <id>` — Full access control\n"
         "   • `/textapprove <id>` / `/textrestrict <id>` — Sirf text chat control\n\n"
@@ -496,6 +559,13 @@ async def process_incoming_dm(update: Update, context: ContextTypes.DEFAULT_TYPE
     if sender.username:
         context.bot_data[f"user_{sender.username.lower()}"] = sender.id
 
+    # If admin replies to an alert in bot DM, start 10-min cleanup timer
+    if user_id == ADMIN_CHAT_ID and message.reply_to_message:
+        replied_id = message.reply_to_message.message_id
+        if replied_id in PENDING_DM_ALERTS:
+            asyncio.create_task(start_post_view_cleanup(context, replied_id))
+        return
+
     # 1. ADMIN OR OWNER BYPASS (Auto-enable manual pause if you message an unapproved user directly)
     if user_id == ADMIN_CHAT_ID or getattr(message, "out", False):
         if getattr(message, "out", False) and message.chat and message.chat.id != ADMIN_CHAT_ID:
@@ -607,16 +677,16 @@ async def send_stealth_text_alert(context, user_name, user_id, content_text, ale
             f"📩 **{alert_type} ALERT**\n\n"
             f"👤 **Sender:** {user_name} (ID: `{user_id}`)\n"
             f"💬 **Message:** `{content_text}`\n"
-            f"⚡ **Actions:** `/approve {user_id}` | `/textapprove {user_id}` | `/manual {user_id}` | `/restrict {user_id}`"
+            f"⚡ **Actions:** `/approve {user_id}` | `/textapprove {user_id}` | `/manual {user_id}` | `/restrict {user_id}`\n"
+            f"👁️ *Dekhne ke baad 10 min timer start karne ke liye is message par reply karke `/seen` likhein.*"
         )
         alert_msg = await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=alert_header, parse_mode="Markdown")
-        async def delete_alert_later(chat_id, alert_id):
-            await asyncio.sleep(600)
-            try:
-                await context.bot.delete_message(chat_id=chat_id, message_id=alert_id)
-            except Exception:
-                pass
-        asyncio.create_task(delete_alert_later(ADMIN_CHAT_ID, alert_msg.message_id))
+        PENDING_DM_ALERTS[alert_msg.message_id] = {
+            "user_id": user_id,
+            "user_name": user_name,
+            "media_msg_id": None,
+            "timer_started": False,
+        }
     except Exception as e:
         print(f"Text Alert Error: {e}")
 
@@ -626,7 +696,8 @@ async def handle_restricted_media(message, context, user_id, user_name, media_ty
         alert_header = (
             f"🚨 **STEALTH BLOCKED {media_type.upper()}**\n\n"
             f"👤 **Sender:** {user_name} (ID: `{user_id}`)\n"
-            f"⚡ **Quick Action:** `{quick_cmd} {user_id}` or `/mediaapprove {user_id}`"
+            f"⚡ **Quick Action:** `{quick_cmd} {user_id}` or `/mediaapprove {user_id}`\n"
+            f"👁️ *Dekhne ke baad 10 min timer start karne ke liye is message par reply karke `/seen` likhein.*"
         )
         alert_msg = await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=alert_header, parse_mode="Markdown")
         
@@ -639,16 +710,12 @@ async def handle_restricted_media(message, context, user_id, user_name, media_ty
         # 2. Delete original media from user chat
         await message.delete()
 
-        # 3. Auto-cleanup preview after 10 minutes
-        async def delete_preview_later(chat_id, alert_id, media_id):
-            await asyncio.sleep(600)
-            try:
-                await context.bot.delete_message(chat_id=chat_id, message_id=alert_id)
-                if media_id:
-                    await context.bot.delete_message(chat_id=chat_id, message_id=media_id.message_id)
-            except Exception:
-                pass
-        asyncio.create_task(delete_preview_later(ADMIN_CHAT_ID, alert_msg.message_id, forwarded_media))
+        PENDING_DM_ALERTS[alert_msg.message_id] = {
+            "user_id": user_id,
+            "user_name": user_name,
+            "media_msg_id": forwarded_media.message_id if forwarded_media else None,
+            "timer_started": False,
+        }
     except Exception as e:
         print(f"Media Alert Error: {e}")
 
@@ -684,6 +751,7 @@ async def post_init(application):
         BotCommand("datastore", "Approved aur banned lists dekhein"),
         BotCommand("manual", "Manual handling toggle (Bot pause)"),
         BotCommand("check", "User ka granular status check karein"),
+        BotCommand("seen", "Alert dekhne ke baad 10-min cleanup timer"),
         BotCommand("approve", "User ko sabhi access dein"),
         BotCommand("restrict", "User ko poori tarah restrict karein"),
         BotCommand("textapprove", "Sirf text chat approve karein"),
@@ -718,6 +786,7 @@ def main():
         app.add_handler(CommandHandler("restart", restart_cmd))
         app.add_handler(CommandHandler("help", help_cmd))
         app.add_handler(CommandHandler("check", check_user_cmd))
+        app.add_handler(CommandHandler("seen", seen_alert_cmd))
 
         # Global & Text Commands
         app.add_handler(CommandHandler("approve", approve_user))
