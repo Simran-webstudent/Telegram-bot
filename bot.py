@@ -23,11 +23,13 @@ from telegram.ext import (
 PORT = int(os.environ.get("PORT", 8080))
 START_TIME = time.time()
 
+
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"Bot is alive and running with Advanced AI & Granular Shield!")
+
 
 def start_dummy_server():
     try:
@@ -36,7 +38,9 @@ def start_dummy_server():
     except Exception as e:
         print(f"Server start error: {e}")
 
+
 threading.Thread(target=start_dummy_server, daemon=True).start()
+
 
 def self_ping_loop():
     while True:
@@ -45,6 +49,7 @@ def self_ping_loop():
         except Exception:
             pass
         time.sleep(180)
+
 
 threading.Thread(target=self_ping_loop, daemon=True).start()
 
@@ -64,22 +69,23 @@ def get_or_create_encryption_key():
     if os.path.exists(KEY_FILE):
         with open(KEY_FILE, "rb") as f:
             return f.read()
-    else:
-        key = Fernet.generate_key()
-        with open(KEY_FILE, "wb") as f:
-            f.write(key)
-        return key
+    key = Fernet.generate_key()
+    with open(KEY_FILE, "wb") as f:
+        f.write(key)
+    return key
+
 
 cipher = Fernet(get_or_create_encryption_key())
+
 
 # --- ENCRYPTED PERSISTENT STORAGE FUNCTIONS ---
 def load_data():
     default_banned = {
-        "abuse", "badword", "idiot", "sex", "porn", "adult", "fuck", "shit", 
+        "abuse", "badword", "idiot", "sex", "porn", "adult", "fuck", "shit",
         "bitch", "bastard", "asshole", "cunt", "dick", "pussy", "slut", "whore",
-        "crap", "damn", "cock", "piss", "bhadwa", "chutiya", "randi", "gali", 
-        "madarchod", "behanchod", "bhenchod", "bhosdike", "gandu", "harami", 
-        "kamine", "kamin", "lauda", "loda", "lund", "choot", "chuut", "saala", 
+        "crap", "damn", "cock", "piss", "bhadwa", "chutiya", "randi", "gali",
+        "madarchod", "behanchod", "bhenchod", "bhosdike", "gandu", "harami",
+        "kamine", "kamin", "lauda", "loda", "lund", "choot", "chuut", "saala",
         "saali", "kamina", "randwa", "tatta", "jhant"
     }
     if os.path.exists(DATA_FILE):
@@ -88,14 +94,15 @@ def load_data():
                 encrypted_data = f.read()
                 decrypted_data = cipher.decrypt(encrypted_data)
                 data = json.loads(decrypted_data.decode("utf-8"))
+                merged_banned = set(data.get("banned_words", [])) | default_banned
                 return (
-                    set(data.get("banned_words", list(default_banned))),
+                    merged_banned,
                     set(data.get("approved_users", [1448151744])),
                     set(data.get("photo_video_approved", [1448151744])),
                     set(data.get("sticker_emoji_approved", [1448151744])),
                     set(data.get("document_audio_approved", [1448151744])),
                     set(data.get("blocked_users", [])),
-                    set(data.get("manual_handled_users", []))
+                    set(data.get("manual_handled_users", [])),
                 )
         except Exception as e:
             print(f"Data Load/Decrypt Error: {e}")
@@ -106,8 +113,9 @@ def load_data():
         {1448151744},
         {1448151744},
         set(),
-        set()
+        set(),
     )
+
 
 def save_data():
     try:
@@ -118,7 +126,7 @@ def save_data():
             "sticker_emoji_approved": list(STICKER_EMOJI_APPROVED),
             "document_audio_approved": list(DOCUMENT_AUDIO_APPROVED),
             "blocked_users": list(BLOCKED_USERS),
-            "manual_handled_users": list(MANUAL_HANDLED_USERS)
+            "manual_handled_users": list(MANUAL_HANDLED_USERS),
         }
         json_str = json.dumps(data)
         encrypted_data = cipher.encrypt(json_str.encode("utf-8"))
@@ -127,14 +135,15 @@ def save_data():
     except Exception as e:
         print(f"Data Save/Encrypt Error: {e}")
 
+
 (
-    BANNED_WORDS, 
-    APPROVED_USERS, 
-    PHOTO_VIDEO_APPROVED, 
-    STICKER_EMOJI_APPROVED, 
-    DOCUMENT_AUDIO_APPROVED, 
-    BLOCKED_USERS, 
-    MANUAL_HANDLED_USERS
+    BANNED_WORDS,
+    APPROVED_USERS,
+    PHOTO_VIDEO_APPROVED,
+    STICKER_EMOJI_APPROVED,
+    DOCUMENT_AUDIO_APPROVED,
+    BLOCKED_USERS,
+    MANUAL_HANDLED_USERS,
 ) = load_data()
 
 USER_STATES = {}
@@ -142,66 +151,88 @@ PENDING_DM_ALERTS = {}
 last_error_state = None
 
 
+async def safe_delete_message(message, tag="Message"):
+    try:
+        await message.delete()
+        return True
+    except Exception as e:
+        print(f"[{tag}] Could not delete message directly in this chat: {e}")
+        return False
+
+
 # --- HELPER TO EXTRACT TARGET USER ID ---
 def get_target_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.business_message or update.message
     if message and message.reply_to_message and message.reply_to_message.from_user:
         return message.reply_to_message.from_user.id
-    elif context.args:
+    if context.args:
         arg = context.args[0]
         if arg.isdigit():
             return int(arg)
-        elif arg.startswith("@"):
+        if arg.startswith("@"):
             target_username = arg.replace("@", "").lower()
             return context.bot_data.get(f"user_{target_username}")
     return None
 
 
-# --- POST-VIEW 10-MIN CLEANUP & STATUS IN BOT DM ---
-async def start_post_view_cleanup(context: ContextTypes.DEFAULT_TYPE, alert_msg_id: int):
-    info = PENDING_DM_ALERTS.get(alert_msg_id)
-    if not info or info.get("timer_started"):
-        return
+# --- POST-VIEW 10-MIN CLEANUP FOR ALL ALERTS OF A USER ID ---
+async def schedule_user_post_view_cleanup(context: ContextTypes.DEFAULT_TYPE, target_user_id: int):
+    matching_ids = [
+        msg_id for msg_id, info in PENDING_DM_ALERTS.items()
+        if info.get("user_id") == target_user_id and not info.get("timer_started")
+    ]
+    if not matching_ids:
+        return 0
 
-    info["timer_started"] = True
-    await asyncio.sleep(600)  # 10 minutes after viewing/marking seen
+    for msg_id in matching_ids:
+        PENDING_DM_ALERTS[msg_id]["timer_started"] = True
 
-    current = PENDING_DM_ALERTS.pop(alert_msg_id, None)
-    if not current:
-        return
+    async def run_batch_cleanup(msg_ids_batch, uid):
+        await asyncio.sleep(600)  # 10 minutes after viewing/marking seen
 
-    removed_items = []
-    try:
-        await context.bot.delete_message(chat_id=ADMIN_CHAT_ID, message_id=alert_msg_id)
-        removed_items.append("alert detail")
-    except Exception as e:
-        print(f"Alert delete error: {e}")
+        removed_count = 0
+        removed_types = set()
+        user_display_name = "User"
 
-    media_msg_id = current.get("media_msg_id")
-    if media_msg_id:
-        try:
-            await context.bot.delete_message(chat_id=ADMIN_CHAT_ID, message_id=media_msg_id)
-            removed_items.append("media preview")
-        except Exception as e:
-            print(f"Media delete error: {e}")
+        for alert_id in msg_ids_batch:
+            item = PENDING_DM_ALERTS.pop(alert_id, None)
+            if not item:
+                continue
+            user_display_name = item.get("user_name", user_display_name)
+            try:
+                await context.bot.delete_message(chat_id=ADMIN_CHAT_ID, message_id=alert_id)
+                removed_count += 1
+                removed_types.add("alert detail")
+            except Exception as e:
+                print(f"Alert delete error ({alert_id}): {e}")
 
-    if removed_items:
-        target_name = current.get("user_name", "User")
-        target_id = current.get("user_id", "Unknown")
-        removed_text = " & ".join(removed_items)
-        try:
-            await context.bot.send_message(
-                chat_id=ADMIN_CHAT_ID,
-                text=(
-                    f"🧹 **BOT DM CLEANUP STATUS**\n\n"
-                    f"👤 **User:** {target_name} (`{target_id}`)\n"
-                    f"🗑️ **Removed:** {removed_text}\n"
-                    f"⏱️ Aapke dekhne ke 10 min baad bot DM se remove kar diya gaya hai."
-                ),
-                parse_mode="Markdown",
-            )
-        except Exception as e:
-            print(f"Cleanup status error: {e}")
+            media_id = item.get("media_msg_id")
+            if media_id:
+                try:
+                    await context.bot.delete_message(chat_id=ADMIN_CHAT_ID, message_id=media_id)
+                    removed_count += 1
+                    removed_types.add("media preview")
+                except Exception as e:
+                    print(f"Media delete error ({media_id}): {e}")
+
+        if removed_count > 0:
+            types_str = " & ".join(sorted(removed_types))
+            try:
+                await context.bot.send_message(
+                    chat_id=ADMIN_CHAT_ID,
+                    text=(
+                        f"🧹 **BOT DM CLEANUP STATUS**\n\n"
+                        f"👤 **User:** {user_display_name} (`{uid}`)\n"
+                        f"🗑️ **Removed:** {removed_count} item(s) ({types_str})\n"
+                        f"⏱️ Aapke `/seen` ke 10 min baad bot DM se remove kar diye gaye hain."
+                    ),
+                    parse_mode="Markdown",
+                )
+            except Exception as e:
+                print(f"Cleanup status error: {e}")
+
+    asyncio.create_task(run_batch_cleanup(matching_ids, target_user_id))
+    return len(matching_ids)
 
 
 async def seen_alert_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -209,22 +240,38 @@ async def seen_alert_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not message or not update.effective_user or update.effective_user.id != ADMIN_CHAT_ID:
         return
 
-    replied = message.reply_to_message
-    if replied and replied.message_id in PENDING_DM_ALERTS:
-        asyncio.create_task(start_post_view_cleanup(context, replied.message_id))
-        await message.reply_text("⏳ Noted! Dekhne ke 10 min baad yeh detail/media bot DM se remove karke status bhej diya jayega.")
+    target_uid = None
+    if context.args and context.args[0].isdigit():
+        target_uid = int(context.args[0])
+    elif message.reply_to_message:
+        replied_info = PENDING_DM_ALERTS.get(message.reply_to_message.message_id)
+        if replied_info:
+            target_uid = replied_info.get("user_id")
+        elif message.reply_to_message.from_user:
+            target_uid = message.reply_to_message.from_user.id
+
+    if not target_uid:
+        await message.reply_text("⚠️ **Usage:** `/seen <USER_ID>` ya kisi alert message par reply karke `/seen` likhein.", parse_mode="Markdown")
+        return
+
+    queued = await schedule_user_post_view_cleanup(context, target_uid)
+    if queued > 0:
+        await message.reply_text(
+            f"⏳ Noted! User `{target_uid}` ke sabhi pending alerts/media ({queued}) 10 min baad bot DM se remove karke status bhej diya jayega.",
+            parse_mode="Markdown",
+        )
     else:
-        await message.reply_text("⚠️ Bot DM mein kisi alert message par reply karke `/seen` likhein.")
+        await message.reply_text(f"ℹ️ User `{target_uid}` ke liye koi naya pending alert queue karne ko nahi mila.", parse_mode="Markdown")
 
 
-# --- ADMIN COMMANDS: STATUS, DATASTORE, MANUAL, RESTART ---
+# --- ADMIN COMMANDS: STATUS, DATASTORE, MANUAL, RESTART, HELP ---
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
         return
     uptime_seconds = int(time.time() - START_TIME)
     hours, remainder = divmod(uptime_seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
-    
+
     status_text = (
         "🟢 **BOT SYSTEM STATUS REPORT** 🚀\n\n"
         f"⏱️ **Uptime:** `{hours}h {minutes}m {seconds}s`\n"
@@ -236,10 +283,11 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await update.message.reply_text(status_text, parse_mode="Markdown")
 
+
 async def datastore_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
         return
-    
+
     report = (
         "📂 **SECURE DATA STORE LISTS** 📊\n\n"
         f"✨ **Approved Text Users:** `{list(APPROVED_USERS)}`\n"
@@ -251,14 +299,15 @@ async def datastore_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await update.message.reply_text(report, parse_mode="Markdown")
 
+
 async def manual_mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
         return
     target_id = get_target_id(update, context)
     if not target_id:
-        await update.message.reply_text("⚠️ **Usage:** `/manual <USER_ID>` (Bot pauses automated replies when you handle the chat)", parse_mode="Markdown")
+        await update.message.reply_text("⚠️ **Usage:** `/manual <USER_ID>`", parse_mode="Markdown")
         return
-    
+
     if target_id in MANUAL_HANDLED_USERS:
         MANUAL_HANDLED_USERS.remove(target_id)
         save_data()
@@ -266,7 +315,8 @@ async def manual_mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         MANUAL_HANDLED_USERS.add(target_id)
         save_data()
-        await update.message.reply_text(f"✋ **Manual Intervention Mode Enabled** for User `{target_id}`. Bot has paused automated actions.", parse_mode="Markdown")
+        await update.message.reply_text(f"✋ **Manual Intervention Mode Enabled** for User `{target_id}`.", parse_mode="Markdown")
+
 
 async def restart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
@@ -274,17 +324,18 @@ async def restart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🔄 **Restarting bot system...** Please wait a few seconds.")
     os._exit(0)
 
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
         return
-    
+
     help_text = (
         "🤖 **ADVANCED SECURE BOT COMMANDS GUIDE** 🚀\n\n"
         "1️⃣ **/status** — Bot system uptime & health\n"
         "2️⃣ **/datastore** — Sabhi approved aur banned lists dekhein\n"
         "3️⃣ **/manual <user_id>** — Manual chat handling toggle karein\n"
         "4️⃣ **/check <user_id>** — User ka granular approval status check karein\n"
-        "5️⃣ **/seen** — Alert par reply karke 10-min DM cleanup timer start karein\n\n"
+        "5️⃣ **/seen <user_id>** — User ke sabhi alerts/media 10 min baad remove karein\n\n"
         "💬 **GLOBAL & TEXT CONTROLS:**\n"
         "   • `/approve <id>` / `/restrict <id>` — Full access control\n"
         "   • `/textapprove <id>` / `/textrestrict <id>` — Sirf text chat control\n\n"
@@ -313,6 +364,7 @@ async def add_word_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     save_data()
     await update.message.reply_text(f"✅ `{word}` added to encrypted banned words list.", parse_mode="Markdown")
 
+
 async def del_word_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
         return
@@ -327,10 +379,11 @@ async def del_word_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text(f"⚠️ `{word}` not found in list.", parse_mode="Markdown")
 
+
 async def list_words_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
         return
-    words_list = ", ".join([f"`{w}`" for w in BANNED_WORDS])
+    words_list = ", ".join([f"`{w}`" for w in sorted(BANNED_WORDS)])
     await update.message.reply_text(f"📋 **Encrypted Banned Words List:**\n\n{words_list}", parse_mode="Markdown")
 
 
@@ -343,7 +396,7 @@ async def check_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         is_blocked = target_id in BLOCKED_USERS
         is_manual = target_id in MANUAL_HANDLED_USERS
         is_text = target_id in APPROVED_USERS and not is_blocked
-        
+
         report_text = (
             f"🔍 **GRANULAR USER REPORT** (ID: `{target_id}`)\n\n"
             f"💬 **Text Status:** {'✨ Approved' if is_text else '🔒 Restricted'}\n"
@@ -371,17 +424,16 @@ async def approve_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         MANUAL_HANDLED_USERS.discard(target_id)
         USER_STATES.pop(target_id, None)
         save_data()
-        await update.message.reply_text(f"✨ **Success!** User (`{target_id}`) fully approved across all text & media categories.", parse_mode="Markdown")
+        await update.message.reply_text(f"✨ **Success!** User (`{target_id}`) fully approved.", parse_mode="Markdown")
     else:
         await update.message.reply_text("⚠️ **Usage:** `/approve <USER_ID>`", parse_mode="Markdown")
+
 
 async def restrict_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
         return
     target_id = get_target_id(update, context)
-    if target_id:
-        if target_id == ADMIN_CHAT_ID:
-            return
+    if target_id and target_id != ADMIN_CHAT_ID:
         BLOCKED_USERS.add(target_id)
         APPROVED_USERS.discard(target_id)
         PHOTO_VIDEO_APPROVED.discard(target_id)
@@ -389,7 +441,7 @@ async def restrict_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         DOCUMENT_AUDIO_APPROVED.discard(target_id)
         MANUAL_HANDLED_USERS.discard(target_id)
         save_data()
-        await update.message.reply_text(f"🔒 **Success!** User (`{target_id}`) fully restricted across all categories!", parse_mode="Markdown")
+        await update.message.reply_text(f"🔒 **Success!** User (`{target_id}`) fully restricted!", parse_mode="Markdown")
     else:
         await update.message.reply_text("⚠️ **Usage:** `/restrict <USER_ID>`", parse_mode="Markdown")
 
@@ -407,6 +459,7 @@ async def text_approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"💬 **Text Approved** for User (`{target_id}`)", parse_mode="Markdown")
     else:
         await update.message.reply_text("⚠️ **Usage:** `/textapprove <USER_ID>`", parse_mode="Markdown")
+
 
 async def text_restrict_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
@@ -435,6 +488,7 @@ async def media_approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text("⚠️ **Usage:** `/mediaapprove <USER_ID>`", parse_mode="Markdown")
 
+
 async def media_restrict_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
         return
@@ -461,6 +515,7 @@ async def photo_approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text("⚠️ **Usage:** `/photoapprove <USER_ID>`", parse_mode="Markdown")
 
+
 async def photo_restrict_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
         return
@@ -471,6 +526,7 @@ async def photo_restrict_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text(f"🔒 **Photo/Video Restricted** for `{target_id}`", parse_mode="Markdown")
     else:
         await update.message.reply_text("⚠️ **Usage:** `/photorestrict <USER_ID>`", parse_mode="Markdown")
+
 
 async def sticker_approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
@@ -483,6 +539,7 @@ async def sticker_approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     else:
         await update.message.reply_text("⚠️ **Usage:** `/stickerapprove <USER_ID>`", parse_mode="Markdown")
 
+
 async def sticker_restrict_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
         return
@@ -494,6 +551,7 @@ async def sticker_restrict_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
     else:
         await update.message.reply_text("⚠️ **Usage:** `/stickerrestrict <USER_ID>`", parse_mode="Markdown")
 
+
 async def doc_approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
         return
@@ -504,6 +562,7 @@ async def doc_approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"📁 **Document/Audio/Voice Approved** for `{target_id}`", parse_mode="Markdown")
     else:
         await update.message.reply_text("⚠️ **Usage:** `/docapprove <USER_ID>`", parse_mode="Markdown")
+
 
 async def doc_restrict_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
@@ -540,7 +599,7 @@ async def process_incoming_dm(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     is_business = False
     business_conn_id = None
-    
+
     if update.business_message:
         message = update.business_message
         is_business = True
@@ -559,14 +618,12 @@ async def process_incoming_dm(update: Update, context: ContextTypes.DEFAULT_TYPE
     if sender.username:
         context.bot_data[f"user_{sender.username.lower()}"] = sender.id
 
-    # If admin replies to an alert in bot DM, start 10-min cleanup timer
     if user_id == ADMIN_CHAT_ID and message.reply_to_message:
-        replied_id = message.reply_to_message.message_id
-        if replied_id in PENDING_DM_ALERTS:
-            asyncio.create_task(start_post_view_cleanup(context, replied_id))
+        replied_info = PENDING_DM_ALERTS.get(message.reply_to_message.message_id)
+        if replied_info and replied_info.get("user_id"):
+            await schedule_user_post_view_cleanup(context, replied_info["user_id"])
         return
 
-    # 1. ADMIN OR OWNER BYPASS (Auto-enable manual pause if you message an unapproved user directly)
     if user_id == ADMIN_CHAT_ID or getattr(message, "out", False):
         if getattr(message, "out", False) and message.chat and message.chat.id != ADMIN_CHAT_ID:
             target_chat_id = message.chat.id
@@ -578,21 +635,16 @@ async def process_incoming_dm(update: Update, context: ContextTypes.DEFAULT_TYPE
     if user_id == context.bot.id:
         return
 
-    # 2. MANUAL INTERVENTION MODE CHECK (BOT PAUSED FOR THIS USER)
     if user_id in MANUAL_HANDLED_USERS:
-        return  # Bot stays completely silent until you approve or change restrictions
+        return
 
-    # 3. BLOCKED USER CHECK
     if user_id in BLOCKED_USERS:
-        try:
-            await message.delete()
-        except Exception as e:
-            print(f"Blocked User Delete Error: {e}")
+        await safe_delete_message(message, "BlockedUser")
         return
 
     user_name = sender.first_name or "User"
 
-    # --- CATEGORIZED MEDIA CHECKS ---
+    # Categorized Media Checks
     is_photo_video = bool(message.photo or message.video or message.video_note)
     is_sticker_emoji = bool(message.sticker or message.animation)
     is_doc_audio = bool(message.document or message.audio or message.voice)
@@ -609,14 +661,15 @@ async def process_incoming_dm(update: Update, context: ContextTypes.DEFAULT_TYPE
         await handle_restricted_media(message, context, user_id, user_name, "Document/Audio/Voice", "/docapprove", is_business, business_conn_id)
         return
 
-    # --- TEXT CONTENT & BANNED WORDS CHECK ---
+    # Text Content & Banned Words Check
     text_content = (message.text or message.caption or "").lower()
-    has_banned_content = any(banned in text_content for banned in BANNED_WORDS)
+    matched_word = next((banned for banned in BANNED_WORDS if banned in text_content), None)
 
-    if has_banned_content:
+    if matched_word:
         try:
+            print(f"[BannedWord] Matched '{matched_word}' from user {user_id} in chat {message.chat_id}")
             await send_stealth_text_alert(context, user_name, user_id, message.text or message.caption or "Media Caption", "BANNED WORD")
-            await message.delete()
+            await safe_delete_message(message, "BannedWord")
             rejection_text = "I was already clear about not wanting inappropriate content. Respect that and stop messaging me."
             if is_business and business_conn_id:
                 await context.bot.send_message(chat_id=message.chat_id, text=rejection_text, business_connection_id=business_conn_id)
@@ -626,13 +679,12 @@ async def process_incoming_dm(update: Update, context: ContextTypes.DEFAULT_TYPE
             print(f"Banned Word Error: {e}")
         return
 
-    # --- UNKNOWN USER CONVERSATION STATE MACHINE (CALM AUTHORITY FLOW) ---
+    # Unknown User Conversation State Machine
     if user_id not in APPROVED_USERS:
-        # Notify Admin DM about incoming unknown message before any action
         await send_stealth_text_alert(context, user_name, user_id, message.text or "None", "UNKNOWN DM")
 
         if user_id not in USER_STATES:
-            USER_STATES[user_id] = 'initial_prompt'
+            USER_STATES[user_id] = "initial_prompt"
             try:
                 prompt_text = "Hey. Who's this, and what's this regarding?"
                 if is_business and business_conn_id:
@@ -645,8 +697,8 @@ async def process_incoming_dm(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         current_state = USER_STATES.get(user_id)
 
-        if current_state == 'initial_prompt':
-            USER_STATES[user_id] = 'awaiting_reason'
+        if current_state == "initial_prompt":
+            USER_STATES[user_id] = "awaiting_reason"
             try:
                 response_text = "I'm doing well, but I don't really do random chats with unknown people unless there's a specific reason or work involved."
                 if is_business and business_conn_id:
@@ -657,14 +709,14 @@ async def process_incoming_dm(update: Update, context: ContextTypes.DEFAULT_TYPE
                 print(f"Awaiting Reason Error: {e}")
             return
 
-        elif current_state == 'awaiting_reason':
+        if current_state == "awaiting_reason":
             try:
                 response_text = "I was already clear about not wanting random chats. Respect that and stop messaging me."
                 if is_business and business_conn_id:
                     await context.bot.send_message(chat_id=message.chat_id, text=response_text, business_connection_id=business_conn_id)
                 else:
                     await message.reply_text(response_text)
-                USER_STATES[user_id] = 'handled'
+                USER_STATES[user_id] = "handled"
             except Exception as e:
                 print(f"Final Boundary Error: {e}")
             return
@@ -677,8 +729,7 @@ async def send_stealth_text_alert(context, user_name, user_id, content_text, ale
             f"📩 **{alert_type} ALERT**\n\n"
             f"👤 **Sender:** {user_name} (ID: `{user_id}`)\n"
             f"💬 **Message:** `{content_text}`\n"
-            f"⚡ **Actions:** `/approve {user_id}` | `/textapprove {user_id}` | `/manual {user_id}` | `/restrict {user_id}`\n"
-            f"👁️ *Dekhne ke baad 10 min timer start karne ke liye is message par reply karke `/seen` likhein.*"
+            f"⚡ **Actions:** `/approve {user_id}` | `/textapprove {user_id}` | `/manual {user_id}` | `/restrict {user_id}`"
         )
         alert_msg = await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=alert_header, parse_mode="Markdown")
         PENDING_DM_ALERTS[alert_msg.message_id] = {
@@ -690,25 +741,23 @@ async def send_stealth_text_alert(context, user_name, user_id, content_text, ale
     except Exception as e:
         print(f"Text Alert Error: {e}")
 
+
 async def handle_restricted_media(message, context, user_id, user_name, media_type, quick_cmd, is_business, business_conn_id):
     try:
-        # 1. Forward/Copy to Admin DM BEFORE deleting
         alert_header = (
             f"🚨 **STEALTH BLOCKED {media_type.upper()}**\n\n"
             f"👤 **Sender:** {user_name} (ID: `{user_id}`)\n"
-            f"⚡ **Quick Action:** `{quick_cmd} {user_id}` or `/mediaapprove {user_id}`\n"
-            f"👁️ *Dekhne ke baad 10 min timer start karne ke liye is message par reply karke `/seen` likhein.*"
+            f"⚡ **Quick Action:** `{quick_cmd} {user_id}` or `/mediaapprove {user_id}`"
         )
         alert_msg = await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=alert_header, parse_mode="Markdown")
-        
+
         forwarded_media = None
         if is_business and business_conn_id:
             forwarded_media = await context.bot.copy_message(chat_id=ADMIN_CHAT_ID, from_chat_id=message.chat_id, message_id=message.message_id)
         else:
             forwarded_media = await message.forward(chat_id=ADMIN_CHAT_ID)
 
-        # 2. Delete original media from user chat
-        await message.delete()
+        await safe_delete_message(message, "RestrictedMedia")
 
         PENDING_DM_ALERTS[alert_msg.message_id] = {
             "user_id": user_id,
@@ -727,8 +776,8 @@ async def delete_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         if message.reply_to_message:
-            await message.reply_to_message.delete()
-        await message.delete()
+            await safe_delete_message(message.reply_to_message, "DeleteReply")
+        await safe_delete_message(message, "DeleteCmd")
     except Exception as e:
         print(f"Delete Error: {e}")
 
@@ -751,7 +800,7 @@ async def post_init(application):
         BotCommand("datastore", "Approved aur banned lists dekhein"),
         BotCommand("manual", "Manual handling toggle (Bot pause)"),
         BotCommand("check", "User ka granular status check karein"),
-        BotCommand("seen", "Alert dekhne ke baad 10-min cleanup timer"),
+        BotCommand("seen", "User ke sabhi alerts 10 min baad remove karein"),
         BotCommand("approve", "User ko sabhi access dein"),
         BotCommand("restrict", "User ko poori tarah restrict karein"),
         BotCommand("textapprove", "Sirf text chat approve karein"),
@@ -765,12 +814,12 @@ async def post_init(application):
         BotCommand("docapprove", "Document/Audio approve karein"),
         BotCommand("docrestrict", "Document/Audio restrict karein"),
         BotCommand("del", "Stealth delete message (.del)"),
-        BotCommand("restart", "Bot system restart karein")
+        BotCommand("restart", "Bot system restart karein"),
     ])
     await application.bot.send_message(
         chat_id=ADMIN_CHAT_ID,
         text="🔐 **Advanced Shield Bot Online!** All granular commands, auto-manual pause, and DM alerts active. 🚀",
-        parse_mode="Markdown"
+        parse_mode="Markdown",
     )
 
 
@@ -779,7 +828,6 @@ def main():
         request = HTTPXRequest(connect_timeout=30.0, read_timeout=30.0, write_timeout=30.0, pool_timeout=30.0)
         app = ApplicationBuilder().token(BOT_TOKEN).request(request).post_init(post_init).build()
 
-        # System & Admin Commands
         app.add_handler(CommandHandler("status", status_cmd))
         app.add_handler(CommandHandler("datastore", datastore_cmd))
         app.add_handler(CommandHandler("manual", manual_mode_cmd))
@@ -788,13 +836,11 @@ def main():
         app.add_handler(CommandHandler("check", check_user_cmd))
         app.add_handler(CommandHandler("seen", seen_alert_cmd))
 
-        # Global & Text Commands
         app.add_handler(CommandHandler("approve", approve_user))
         app.add_handler(CommandHandler("restrict", restrict_user))
         app.add_handler(CommandHandler("textapprove", text_approve_cmd))
         app.add_handler(CommandHandler("textrestrict", text_restrict_cmd))
 
-        # Global & Granular Media Commands
         app.add_handler(CommandHandler("mediaapprove", media_approve_cmd))
         app.add_handler(CommandHandler("mediarestrict", media_restrict_cmd))
         app.add_handler(CommandHandler("photoapprove", photo_approve_cmd))
@@ -804,22 +850,20 @@ def main():
         app.add_handler(CommandHandler("docapprove", doc_approve_cmd))
         app.add_handler(CommandHandler("docrestrict", doc_restrict_cmd))
 
-        # Banned Words & Stealth Delete
         app.add_handler(CommandHandler("addword", add_word_cmd))
         app.add_handler(CommandHandler("delword", del_word_cmd))
         app.add_handler(CommandHandler("listwords", list_words_cmd))
         app.add_handler(CommandHandler("del", delete_cmd))
         app.add_handler(MessageHandler(filters.Regex(r"^\.del$"), delete_cmd))
         app.add_handler(MessageHandler(filters.CONTACT, handle_contact_share))
-        
-        # Main Unified DM & Business Handler
+
         app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, process_incoming_dm))
 
         app.add_error_handler(error_handler)
 
         print("Advanced Bot is running smoothly...")
         app.run_polling(poll_interval=1.0, timeout=30, drop_pending_updates=True)
-        
+
     except Exception as e:
         print(f"Bot start error: {e}")
 
